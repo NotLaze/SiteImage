@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Image Scraper — paste a URL to show all images</title>
+<style>
+  :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial; color:#111}
+  body{margin:0;padding:18px;line-height:1.35;background:#f7f7fb}
+  header{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  input[type=url]{flex:1;padding:10px;border:1px solid #d0d4dd;border-radius:8px;min-width:220px}
+  button{padding:10px 14px;border-radius:8px;border:0;background:#0b63e5;color:white;cursor:pointer}
+  .note{font-size:13px;color:#555;margin-top:8px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin-top:18px}
+  .card{background:white;padding:8px;border-radius:8px;border:1px solid #e3e6ee;display:flex;flex-direction:column;gap:6px}
+  .thumb{width:100%;height:140px;object-fit:cover;border-radius:6px;background:#eee}
+  .meta{font-size:12px;color:#333;word-break:break-all}
+  .small{font-size:12px;color:#666}
+  footer{margin-top:18px;font-size:13px;color:#666}
+  .err{color:#a00}
+</style>
+</head>
+<body>
+  <header>
+    <input id="url" type="url" placeholder="Paste a webpage URL (https://example.com)" />
+    <button id="go">Show images</button>
+    <button id="clear" title="Clear results">Clear</button>
+  </header>
+  <div class="note">Default proxy: <code>api.allorigins.win</code> (works for many sites). If nothing appears, see Cloudflare Worker proxy instructions below.</div>
+  <div id="status" class="note small"></div>
+  <div id="results" class="grid" aria-live="polite"></div>
+  <footer>
+    <div class="small">Caveats: GitHub Pages is static — many sites block cross-origin fetches (CORS). Respect robots.txt, pay attention to copyright. If a page is JS-heavy and populates images dynamically, the client-side fetch will only return server HTML (not images created later by JS).</div>
+  </footer>
+
+<script>
+(async function(){
+  const $ = id => document.getElementById(id);
+  const input = $('url');
+  const go = $('go');
+  const clearBtn = $('clear');
+  const results = $('results');
+  const status = $('status');
+
+  // Default proxy — change this to your own worker URL like "https://your-worker.workers.dev/fetch?url="
+  const PROXY_BASE = 'https://api.allorigins.win/raw?url=';
+
+  function setStatus(txt, isErr=false){
+    status.textContent = txt || '';
+    status.className = isErr ? 'note small err' : 'note small';
+  }
+
+  function resolveUrl(base, relative){
+    try{
+      return new URL(relative, base).toString();
+    }catch(e){
+      return null;
+    }
+  }
+
+  function extractFromSrcset(srcset, base){
+    // srcset format: "a.jpg 1x, b.jpg 2x" or "a.jpg 100w, b.jpg 200w"
+    if(!srcset) return [];
+    return srcset.split(',').map(s => s.trim().split(/\s+/)[0]).map(p=>resolveUrl(base,p)).filter(Boolean);
+  }
+
+  function extractBackgroundImages(styleValue){
+    // match url("...") and url(...)
+    if(!styleValue) return [];
+    const re = /url\((['"]?)(.*?)\1\)/g;
+    let match; const out = [];
+    while((match = re.exec(styleValue)) !== null){
+      out.push(match[2]);
+    }
+    return out;
+  }
+
+  function createCard(src, origin){
+    const card = document.createElement('div'); card.className='card';
+    const img = document.createElement('img'); img.className='thumb';
+    img.loading = 'lazy';
+    img.src = src;
+    img.onerror = ()=> { img.style.opacity = 0.5; img.alt = 'failed to load'; };
+    const meta = document.createElement('div'); meta.className='meta';
+    const a = document.createElement('a'); a.href = src; a.target='_blank'; a.rel='noopener noreferrer';
+    a.textContent = src;
+    const btns = document.createElement('div'); btns.style.display='flex'; btns.style.gap='6px'; btns.style.marginTop='6px';
+    const dl = document.createElement('a'); dl.href = src; dl.textContent='Open'; dl.target='_blank'; dl.rel='noopener noreferrer'; dl.style.fontSize='12px';
+    const copy = document.createElement('button'); copy.textContent='Copy URL'; copy.style.fontSize='12px';
+    copy.onclick = ()=> navigator.clipboard?.writeText(src).then(()=> setStatus('Copied URL to clipboard')).catch(()=> setStatus('Copy failed', true));
+    btns.appendChild(dl); btns.appendChild(copy);
+
+    card.appendChild(img);
+    meta.appendChild(a);
+    card.appendChild(meta);
+    card.appendChild(btns);
+    const originDiv = document.createElement('div'); originDiv.className='small'; originDiv.textContent = `from: ${origin}`;
+    card.appendChild(originDiv);
+    return card;
+  }
+
+  function clearResults(){
+    results.innerHTML='';
+    setStatus('');
+  }
+
+  clearBtn.onclick = clearResults;
+
+  go.onclick = async ()=>{
+    clearResults();
+    let url = input.value.trim();
+    if(!url) { setStatus('Paste a URL first', true); return; }
+    // Normalize
+    if(!/^https?:\/\//i.test(url)) url = 'http://' + url;
+    setStatus('Fetching HTML (via proxy)...');
+    try{
+      const proxyUrl = PROXY_BASE + encodeURIComponent(url);
+      const response = await fetch(proxyUrl, {mode: 'cors'});
+      if(!response.ok) throw new Error('Proxy fetch failed: ' + response.status);
+      const text = await response.text();
+      // parse
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(text, 'text/html');
+      const baseEl = doc.querySelector('base');
+      const baseHref = baseEl ? resolveUrl(url, baseEl.getAttribute('href')) : url;
+
+      const found = new Set();
+      const add = (raw, originTag)=>{
+        if(!raw) return;
+        // ignore data: small or inline images? we include them for completeness
+        // resolve relative urls
+        const abs = resolveUrl(baseHref, raw) || resolveUrl(url, raw) || raw;
+        if(!abs) return;
+        if(!found.has(abs)){ found.add(abs); results.appendChild(createCard(abs, originTag || 'unknown'));}
+      };
+
+      // <img src>, srcset
+      doc.querySelectorAll('img').forEach(img=>{
+        add(img.getAttribute('src'), '<img>');
+        add(img.getAttribute('data-src') || img.getAttribute('data-lazy') || img.getAttribute('data-original'), '<img data-*>');
+        add(...extractFromSrcset(img.getAttribute('srcset')||'', baseHref).map(v=>[v,'<img srcset>']));
+        // extractFromSrcset returns array; adjust below
+        const sset = extractFromSrcset(img.getAttribute('srcset')||'', baseHref);
+        sset.forEach(s=>add(s,'<img srcset>'));
+      });
+
+      // <picture> <source srcset>
+      doc.querySelectorAll('source').forEach(src=>{
+        const ss = src.getAttribute('srcset');
+        extractFromSrcset(ss, baseHref).forEach(s=>add(s,'<source>'));
+        add(src.getAttribute('src'),'<source>');
+      });
+
+      // inline style background images
+      doc.querySelectorAll('[style]').forEach(el=>{
+        const bgs = extractBackgroundImages(el.getAttribute('style')||'');
+        bgs.forEach(b=>add(b,'style'));
+      });
+
+      // CSS files referenced — attempt to fetch linked CSS and extract background images
+      const cssLinks = Array.from(doc.querySelectorAll('link[rel="stylesheet"]')).map(l => l.getAttribute('href')).filter(Boolean);
+      for(const cssHref of cssLinks){
+        try{
+          const cssUrl = resolveUrl(baseHref, cssHref);
+          const rc = await fetch(PROXY_BASE + encodeURIComponent(cssUrl));
+          if(!rc.ok) continue;
+          const cssText = await rc.text();
+          // find url(...) in css
+          const re = /url\((['"]?)(.*?)\1\)/g;
+          let m;
+          while((m = re.exec(cssText)) !== null){
+            add(m[2], 'css:' + cssHref);
+          }
+        }catch(e){
+          // ignore css fetch errors
+        }
+      }
+
+      // also look for <meta property="og:image"> and twitter:image
+      const metas = ['og:image','twitter:image'];
+      metas.forEach(name=>{
+        const me = doc.querySelector(`meta[property="${name}"],meta[name="${name}"]`);
+        if(me) add(me.getAttribute('content')||me.getAttribute('value'), name);
+      });
+
+      if(found.size === 0){
+        setStatus('No images found or the site blocks cross-origin requests. Try deploying the Cloudflare Worker proxy (instructions below) and update PROXY_BASE.', true);
+      }else{
+        setStatus(`Found ${found.size} images.`);
+      }
+
+    }catch(err){
+      console.error(err);
+      setStatus('Fetch failed — likely CORS or proxy blocked. See instructions below to deploy your own proxy.', true);
+    }
+  };
+
+  // allow pressing Enter in URL field
+  input.addEventListener('keydown', e => { if(e.key === 'Enter') go.click(); });
+
+})();
+</script>
+</body>
+</html>
